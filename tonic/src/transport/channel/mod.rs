@@ -55,7 +55,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 use tokio::sync::mpsc::{Sender, channel};
-use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOwned};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use hyper::rt;
 use tower::balance::p2c::Balance;
@@ -92,8 +92,8 @@ impl HandoffFlag {
 }
 
 /// Thin service wrapper inside `tower::buffer::Buffer` that removes the private
-/// [`HandoffFlag`] extension before forwarding to the inner service and records
-/// that handoff completed once `inner.call(req)` returns its response future.
+/// [`HandoffFlag`] extension and marks handoff immediately before forwarding to
+/// `inner.call(req)`.
 struct HandoffTracker<S> {
     inner: S,
 }
@@ -117,12 +117,73 @@ where
     }
 
     fn call(&mut self, mut req: Request<Body>) -> Self::Future {
-        let handoff = req.extensions_mut().remove::<HandoffFlag>();
-        let fut = self.inner.call(req);
-        if let Some(handoff) = handoff {
+        if let Some(handoff) = req.extensions_mut().remove::<HandoffFlag>() {
             handoff.mark();
         }
-        fut
+        self.inner.call(req)
+    }
+}
+
+/// Shared worker-stopped signal with a lock-free atomic fast path and a
+/// [`CancellationToken`] slow path for waking parked pre-handoff futures.
+struct WorkerSignal {
+    stopped: AtomicBool,
+    token: CancellationToken,
+}
+
+impl WorkerSignal {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            token: CancellationToken::new(),
+        }
+    }
+
+    fn mark_stopped(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.token.cancel();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn cancelled_owned(&self) -> WaitForCancellationFutureOwned {
+        self.token.clone().cancelled_owned()
+    }
+}
+
+struct WorkerStopGuard {
+    signal: Arc<WorkerSignal>,
+}
+
+impl Drop for WorkerStopGuard {
+    fn drop(&mut self) {
+        self.signal.mark_stopped();
+    }
+}
+
+/// Shared per-channel monitor holding the worker signal and an idle `Buffer`
+/// probe handle used only on the closed/error path.
+///
+/// Kept separate from `WorkerSignal` so `MonitoredWorker` never holds an
+/// `mpsc::Sender` reference cycle.
+struct ChannelMonitor {
+    signal: Arc<WorkerSignal>,
+    probe: BufferService,
+}
+
+impl ChannelMonitor {
+    fn new(signal: Arc<WorkerSignal>, probe: BufferService) -> Arc<Self> {
+        Arc::new(Self { signal, probe })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.signal.is_stopped()
+    }
+
+    fn closed_error(&self) -> super::Error {
+        closed_channel_error(&self.probe)
     }
 }
 
@@ -134,21 +195,17 @@ struct MonitoredWorker<F> {
     #[pin]
     worker: F,
     // Declared after `worker` so `worker` (and its `mpsc::Receiver` / queued
-    // messages) are dropped before `close_guard` cancels `worker_stopped`.
-    close_guard: Option<DropGuard>,
+    // messages) are dropped before `stop_guard` marks the signal stopped.
+    stop_guard: Option<WorkerStopGuard>,
 }
 
 impl<F> MonitoredWorker<F> {
-    fn new(worker: F) -> (Self, CancellationToken) {
-        let token = CancellationToken::new();
-        let close_guard = Some(token.clone().drop_guard());
-        (
-            Self {
-                worker,
-                close_guard,
-            },
-            token,
-        )
+    fn new(worker: F) -> (Self, Arc<WorkerSignal>) {
+        let signal = Arc::new(WorkerSignal::new());
+        let stop_guard = Some(WorkerStopGuard {
+            signal: Arc::clone(&signal),
+        });
+        (Self { worker, stop_guard }, signal)
     }
 }
 
@@ -159,7 +216,7 @@ impl<F: Future<Output = ()>> Future for MonitoredWorker<F> {
         let this = self.project();
         match this.worker.poll(cx) {
             Poll::Ready(()) => {
-                this.close_guard.take();
+                this.stop_guard.take();
                 Poll::Ready(())
             }
             Poll::Pending => Poll::Pending,
@@ -209,7 +266,7 @@ fn closed_channel_error(svc: &BufferService) -> super::Error {
 #[derive(Clone)]
 pub struct Channel {
     svc: BufferService,
-    worker_stopped: CancellationToken,
+    monitor: Arc<ChannelMonitor>,
 }
 
 /// A future that resolves to an HTTP response.
@@ -224,9 +281,8 @@ enum ResponseFutureState {
     Pending {
         inner: BufferResponseFuture<BoxFuture<'static, Result<Response<Body>, crate::BoxError>>>,
         handoff: HandoffFlag,
-        worker_stopped: CancellationToken,
+        monitor: Option<Arc<ChannelMonitor>>,
         closed_wait: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
-        closed_probe: Option<BufferService>,
     },
 }
 
@@ -315,14 +371,12 @@ impl Channel {
 
         let svc = HandoffTracker::new(Connection::lazy(connector, endpoint));
         let (svc, worker) = Buffer::pair(svc, buffer_size);
-        let (worker, worker_stopped) = MonitoredWorker::new(worker);
+        let (worker, signal) = MonitoredWorker::new(worker);
+        let monitor = ChannelMonitor::new(signal, svc.clone());
 
         executor.execute(worker);
 
-        Channel {
-            svc,
-            worker_stopped,
-        }
+        Channel { svc, monitor }
     }
 
     /// Connect to the provided [`Endpoint`] using the provided connector, and return a new [`Channel`].
@@ -343,13 +397,11 @@ impl Channel {
             .map_err(super::Error::from_source)?;
         let svc = HandoffTracker::new(svc);
         let (svc, worker) = Buffer::pair(svc, buffer_size);
-        let (worker, worker_stopped) = MonitoredWorker::new(worker);
+        let (worker, signal) = MonitoredWorker::new(worker);
+        let monitor = ChannelMonitor::new(signal, svc.clone());
         executor.execute(worker);
 
-        Ok(Channel {
-            svc,
-            worker_stopped,
-        })
+        Ok(Channel { svc, monitor })
     }
 
     pub(crate) fn balance<D, E>(discover: D, buffer_size: usize, executor: E) -> Self
@@ -363,13 +415,11 @@ impl Channel {
 
         let svc = HandoffTracker::new(BoxService::new(svc));
         let (svc, worker) = Buffer::pair(svc, buffer_size);
-        let (worker, worker_stopped) = MonitoredWorker::new(worker);
+        let (worker, signal) = MonitoredWorker::new(worker);
+        let monitor = ChannelMonitor::new(signal, svc.clone());
         executor.execute(Box::pin(worker));
 
-        Channel {
-            svc,
-            worker_stopped,
-        }
+        Channel { svc, monitor }
     }
 }
 
@@ -383,8 +433,8 @@ impl Service<http::Request<Body>> for Channel {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => Poll::Ready(Err(super::Error::from_channel_error(err))),
             Poll::Ready(Ok(())) => {
-                if self.worker_stopped.is_cancelled() {
-                    Poll::Ready(Err(closed_channel_error(&self.svc)))
+                if self.monitor.is_stopped() {
+                    Poll::Ready(Err(self.monitor.closed_error()))
                 } else {
                     Poll::Ready(Ok(()))
                 }
@@ -393,9 +443,9 @@ impl Service<http::Request<Body>> for Channel {
     }
 
     fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
-        if self.worker_stopped.is_cancelled() {
+        if self.monitor.is_stopped() {
             return ResponseFuture {
-                state: ResponseFutureState::Failed(Some(closed_channel_error(&self.svc))),
+                state: ResponseFutureState::Failed(Some(self.monitor.closed_error())),
             };
         }
 
@@ -408,9 +458,8 @@ impl Service<http::Request<Body>> for Channel {
             state: ResponseFutureState::Pending {
                 inner,
                 handoff,
-                worker_stopped: self.worker_stopped.clone(),
+                monitor: Some(Arc::clone(&self.monitor)),
                 closed_wait: None,
-                closed_probe: Some(self.svc.clone()),
             },
         }
     }
@@ -427,9 +476,8 @@ impl Future for ResponseFuture {
             ResponseFutureState::Pending {
                 inner,
                 handoff,
-                worker_stopped,
+                monitor,
                 closed_wait,
-                closed_probe,
             } => {
                 let mut poll_inner = |cx: &mut Context<'_>| {
                     Pin::new(&mut *inner).poll(cx).map_err(|err| {
@@ -443,21 +491,25 @@ impl Future for ResponseFuture {
 
                 if let Poll::Ready(res) = poll_inner(cx) {
                     *closed_wait = None;
-                    *closed_probe = None;
+                    *monitor = None;
                     return Poll::Ready(res);
                 }
 
                 if handoff.is_handed_off() {
                     *closed_wait = None;
-                    *closed_probe = None;
+                    *monitor = None;
                     return Poll::Pending;
                 }
 
-                let stopped = if worker_stopped.is_cancelled() {
+                let Some(active_monitor) = monitor.as_ref() else {
+                    return Poll::Pending;
+                };
+
+                let stopped = if active_monitor.is_stopped() {
                     true
                 } else {
                     let wait = closed_wait
-                        .get_or_insert_with(|| Box::pin(worker_stopped.clone().cancelled_owned()));
+                        .get_or_insert_with(|| Box::pin(active_monitor.signal.cancelled_owned()));
                     wait.as_mut().poll(cx).is_ready()
                 };
 
@@ -470,18 +522,18 @@ impl Future for ResponseFuture {
                 // completed immediately before shutdown.
                 if let Poll::Ready(res) = poll_inner(cx) {
                     *closed_wait = None;
-                    *closed_probe = None;
+                    *monitor = None;
                     return Poll::Ready(res);
                 }
 
                 if handoff.is_handed_off() {
                     *closed_wait = None;
-                    *closed_probe = None;
+                    *monitor = None;
                     return Poll::Pending;
                 }
 
-                let err = match closed_probe.take() {
-                    Some(svc) => closed_channel_error(&svc),
+                let err = match monitor.take() {
+                    Some(m) => m.closed_error(),
                     None => super::Error::new_channel_closed(),
                 };
                 *closed_wait = None;
@@ -713,6 +765,130 @@ mod tests {
     }
 
     #[test]
+    fn local_close_wakes_parked_response_future_from_another_thread() {
+        struct NotifyOnPending<F> {
+            fut: F,
+            on_pending: Option<std::sync::mpsc::Sender<()>>,
+        }
+
+        impl<F: Future + Unpin> Future for NotifyOnPending<F> {
+            type Output = F::Output;
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                match Pin::new(&mut self.fut).poll(cx) {
+                    Poll::Ready(out) => Poll::Ready(out),
+                    Poll::Pending => {
+                        if let Some(tx) = self.on_pending.take() {
+                            let _ = tx.send(());
+                        }
+                        Poll::Pending
+                    }
+                }
+            }
+        }
+
+        struct PendingService;
+
+        impl Service<Request<Body>> for PendingService {
+            type Response = Response<Body>;
+            type Error = crate::BoxError;
+            type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+
+            fn call(&mut self, _req: Request<Body>) -> Self::Future {
+                Box::pin(future::pending())
+            }
+        }
+
+        let caller_rt = new_caller_runtime();
+
+        // Case 1: owner_rt dropped from another OS thread while ResponseFuture is
+        // actively parked in `.await`.
+        {
+            let owner_rt = new_owner_runtime();
+            let (mut channel, _tx) =
+                owner_rt.block_on(async { Channel::balance_channel::<usize>(16) });
+
+            caller_rt.block_on(async {
+                channel.ready().await.unwrap();
+            });
+            let fut = channel.call(Request::new(Body::empty()));
+
+            let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+            let drop_thread = std::thread::spawn(move || {
+                parked_rx.recv().unwrap();
+                drop(owner_rt);
+            });
+
+            caller_rt.block_on(async {
+                let err = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    NotifyOnPending {
+                        fut,
+                        on_pending: Some(parked_tx),
+                    },
+                )
+                .await
+                .expect("parked ResponseFuture did not wake on cross-thread runtime drop")
+                .expect_err("parked call must fail after cross-thread runtime drop");
+                assert_status_preserves_channel_closed(err, true);
+            });
+
+            drop_thread.join().unwrap();
+            drop(channel);
+        }
+
+        // Case 2: `closed_wait` is the ONLY waker (worker dropped `mpsc::Receiver`
+        // before `WorkerStopGuard` dropped, so `inner` stays permanently pending
+        // while `channel` is retained until `stop_guard` fires `WorkerSignal`).
+        {
+            let (svc, worker) = Buffer::pair(HandoffTracker::new(PendingService), 8);
+            let signal = Arc::new(WorkerSignal::new());
+            let stop_guard = WorkerStopGuard {
+                signal: Arc::clone(&signal),
+            };
+            let monitor = ChannelMonitor::new(signal, svc.clone());
+            let mut channel = Channel { svc, monitor };
+
+            caller_rt.block_on(async {
+                channel.ready().await.unwrap();
+            });
+
+            // Simulate the window after `worker` drops `mpsc::Receiver` and before
+            // `stop_guard` drops: `call()` enqueues into the dead queue via the
+            // stale `OwnedPermit`, so `inner` will never wake while `channel` lives.
+            drop(worker);
+            let fut = channel.call(Request::new(Body::empty()));
+
+            let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+            let drop_thread = std::thread::spawn(move || {
+                parked_rx.recv().unwrap();
+                drop(stop_guard);
+            });
+
+            caller_rt.block_on(async {
+                let err = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    NotifyOnPending {
+                        fut,
+                        on_pending: Some(parked_tx),
+                    },
+                )
+                .await
+                .expect("closed_wait did not wake parked ResponseFuture")
+                .expect_err("closed_wait wakeup must return ChannelClosed");
+                assert_status_preserves_channel_closed(err, true);
+            });
+
+            drop_thread.join().unwrap();
+            drop(channel);
+        }
+    }
+
+    #[test]
     fn service_error_after_ready_does_not_stall_or_report_channel_closed() {
         struct FailPollReadyConnector {
             fail_rx: oneshot::Receiver<()>,
@@ -833,12 +1009,10 @@ mod tests {
                     resp_rx: Some(resp_rx),
                 });
                 let (svc, worker) = Buffer::pair(svc, 8);
-                let (worker, worker_stopped) = MonitoredWorker::new(worker);
+                let (worker, signal) = MonitoredWorker::new(worker);
+                let monitor = ChannelMonitor::new(signal, svc.clone());
                 tokio::spawn(worker);
-                Channel {
-                    svc,
-                    worker_stopped,
-                }
+                Channel { svc, monitor }
             });
 
             caller_rt.block_on(async {
@@ -884,12 +1058,10 @@ mod tests {
                     resp_rx: Some(resp_rx),
                 });
                 let (svc, worker) = Buffer::pair(svc, 8);
-                let (worker, worker_stopped) = MonitoredWorker::new(worker);
+                let (worker, signal) = MonitoredWorker::new(worker);
+                let monitor = ChannelMonitor::new(signal, svc.clone());
                 tokio::spawn(worker);
-                Channel {
-                    svc,
-                    worker_stopped,
-                }
+                Channel { svc, monitor }
             });
 
             caller_rt.block_on(async {
