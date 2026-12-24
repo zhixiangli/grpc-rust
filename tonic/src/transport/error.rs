@@ -40,6 +40,8 @@ struct ErrorImpl {
 pub(crate) enum Kind {
     Transport,
     #[cfg(feature = "channel")]
+    ChannelClosed,
+    #[cfg(feature = "channel")]
     InvalidUri,
     #[cfg(feature = "channel")]
     InvalidUserAgent,
@@ -63,6 +65,42 @@ impl Error {
         Error::new(Kind::Transport).with(source)
     }
 
+    /// Returns `true` if the local channel dispatch worker disappeared before
+    /// handing the request off to the underlying transport service.
+    ///
+    /// This typically occurs when the Tokio runtime or executor hosting the
+    /// `Channel` background worker has been shut down or dropped while the
+    /// channel handle is still in use.
+    ///
+    /// Returns `false` for connection errors, TLS errors, remote disconnects,
+    /// HTTP/2 resets, timeouts, and any failure observed after a request has
+    /// been handed off to the underlying service.
+    pub fn is_channel_closed(&self) -> bool {
+        #[cfg(feature = "channel")]
+        {
+            matches!(self.inner.kind, Kind::ChannelClosed)
+        }
+        #[cfg(not(feature = "channel"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "channel")]
+    pub(crate) fn new_channel_closed() -> Self {
+        Error::new(Kind::ChannelClosed)
+    }
+
+    #[cfg(feature = "channel")]
+    pub(crate) fn from_channel_error(source: impl Into<crate::BoxError>) -> Self {
+        let source = source.into();
+        if source.is::<tower::buffer::error::Closed>() {
+            Error::new(Kind::ChannelClosed).with(source)
+        } else {
+            Error::new(Kind::Transport).with(source)
+        }
+    }
+
     #[cfg(feature = "channel")]
     pub(crate) fn new_invalid_uri() -> Self {
         Error::new(Kind::InvalidUri)
@@ -76,6 +114,8 @@ impl Error {
     fn description(&self) -> &str {
         match &self.inner.kind {
             Kind::Transport => "transport error",
+            #[cfg(feature = "channel")]
+            Kind::ChannelClosed => "channel closed",
             #[cfg(feature = "channel")]
             Kind::InvalidUri => "invalid URI",
             #[cfg(feature = "channel")]
@@ -112,5 +152,16 @@ impl StdError for Error {
             .source
             .as_ref()
             .map(|source| &**source as &(dyn StdError + 'static))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_error_is_not_channel_closed() {
+        let err = Error::from_source(std::io::Error::other("boom"));
+        assert!(!err.is_channel_closed());
     }
 }
