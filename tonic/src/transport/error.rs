@@ -70,11 +70,19 @@ impl Error {
     ///
     /// This typically occurs when the Tokio runtime or executor hosting the
     /// `Channel` background worker has been shut down or dropped while the
-    /// channel handle is still in use.
+    /// channel handle is still in use, or if the background worker task
+    /// panicked before handing off the request (and on subsequent calls after a
+    /// worker panic).
     ///
     /// Returns `false` for connection errors, TLS errors, remote disconnects,
-    /// HTTP/2 resets, timeouts, and any failure observed after a request has
-    /// been handed off to the underlying service.
+    /// HTTP/2 resets, timeouts, inner-service `poll_ready` failures (which also
+    /// permanently stop the worker without indicating local runtime teardown),
+    /// and any failure observed after a request has been handed off to the
+    /// underlying service.
+    ///
+    /// Callers inspect this directly on `Channel` / `Grpc::ready` errors, or by
+    /// downcasting `Status::source()` to `tonic::transport::Error` on errors
+    /// mapped via `Status::from_error` (including `Grpc` RPC methods).
     pub fn is_channel_closed(&self) -> bool {
         #[cfg(feature = "channel")]
         {
